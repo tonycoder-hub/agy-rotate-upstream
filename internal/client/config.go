@@ -20,9 +20,11 @@ const (
 )
 
 type Config struct {
-	Server    string `json:"server"`
-	MachineID string `json:"machine_id"`
-	Name      string `json:"name,omitempty"`
+	Server        string `json:"server"`
+	MachineID     string `json:"machine_id"`
+	Name          string `json:"name,omitempty"`
+	UpstreamProxy string `json:"upstream_proxy,omitempty"`
+	FallbackProxy string `json:"fallback_proxy,omitempty"`
 }
 
 func Dir() string {

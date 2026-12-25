@@ -29,6 +29,7 @@ import (
 	"github.com/riba2534/agy-rotate/internal/pool"
 	"github.com/riba2534/agy-rotate/internal/proxy"
 	"github.com/riba2534/agy-rotate/internal/store"
+	"github.com/riba2534/agy-rotate/internal/upstream"
 	"github.com/riba2534/agy-rotate/internal/web"
 )
 
@@ -178,6 +179,8 @@ func cmdServe(ctx context.Context, args []string) error {
 	proxyListen := fs.String("proxy", envOr("AGY_ROTATE_PROXY_LISTEN", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "代理监听地址")
 	publicURL := fs.String("public-url", envOr("AGY_ROTATE_PUBLIC_URL", fmt.Sprintf("http://127.0.0.1:%d", defaultWebPort)), "浏览器访问看板的地址（OAuth 回调基于它）")
 	proxyAddr := fs.String("proxy-addr", envOr("AGY_ROTATE_PROXY_ADDR", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "agy 连接代理用的地址（只用于页面说明）")
+	upstreamProxy := fs.String("upstream-proxy", "", "上游出网代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "备用上游出网代理地址（主代理预写建连失败时回退，direct 清除）")
 	_ = fs.Parse(args)
 	remoteEnabled := envBool("AGY_ROTATE_REMOTE_ENABLED", false)
 	sessionIdle := envDuration("AGY_ROTATE_SESSION_IDLE", 30*time.Minute)
@@ -185,6 +188,13 @@ func cmdServe(ctx context.Context, args []string) error {
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
+
+	upstreamCfg := resolveUpstreamConfig(upstream.Config{}, fs, *upstreamProxy, *fallbackProxy)
+	avoidListen := []string{*proxyListen, *webListen, *proxyAddr}
+	primaryUpstream, fallbackUpstream, err := upstream.ParseConfig(upstreamCfg, avoidListen...)
+	if err != nil {
+		return fmt.Errorf("上游代理配置无效: %w", err)
+	}
 
 	secret := strings.TrimSpace(os.Getenv("AGY_ROTATE_CLIENT_SECRET"))
 	if secret == "" {
@@ -218,6 +228,30 @@ func cmdServe(ctx context.Context, args []string) error {
 	}
 
 	api := googleapi.NewWithOAuthProfile(strings.TrimSpace(os.Getenv("AGY_ROTATE_CLIENT_ID")), secret)
+	var (
+		upstreamTransport http.RoundTripper
+		upstreamDial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	)
+	if primaryUpstream != nil {
+		apiHTTP, err := upstream.NewHTTPClient(upstreamCfg, 30*time.Second, avoidListen...)
+		if err != nil {
+			return fmt.Errorf("初始化上游 HTTP 客户端: %w", err)
+		}
+		api.HTTP = apiHTTP
+		upstreamTransport, err = upstream.NewTransport(upstreamCfg, 10*time.Minute, avoidListen...)
+		if err != nil {
+			return fmt.Errorf("初始化上游代理 Transport: %w", err)
+		}
+		upstreamDial, err = upstream.NewDialer(upstreamCfg, avoidListen...)
+		if err != nil {
+			return fmt.Errorf("初始化上游代理拨号器: %w", err)
+		}
+		logAttrs := []any{"primary", primaryUpstream.Redacted()}
+		if fallbackUpstream != nil {
+			logAttrs = append(logAttrs, "fallback", fallbackUpstream.Redacted())
+		}
+		log.Info("已启用上游出网代理", logAttrs...)
+	}
 	p, err := pool.New(st, api, pool.Config{}, log)
 	if err != nil {
 		return fmt.Errorf("初始化账号池: %w", err)
@@ -261,6 +295,8 @@ func cmdServe(ctx context.Context, args []string) error {
 			AllowedHosts:   allowedTargets,
 			SessionIdle:    sessionIdle,
 			PublicEnabled:  true,
+			Transport:      upstreamTransport,
+			Dial:           upstreamDial,
 			Log:            log,
 		})
 		if err != nil {
@@ -271,7 +307,7 @@ func cmdServe(ctx context.Context, args []string) error {
 
 	proxySrv := &http.Server{
 		Addr:              *proxyListen,
-		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, Log: log}),
+		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, Transport: upstreamTransport, Dial: upstreamDial, Log: log}),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
@@ -371,4 +407,43 @@ func defaultDataDir() string {
 		return "data"
 	}
 	return filepath.Join(home, ".config", "agy-rotate-docker", "data")
+}
+
+// resolveUpstreamConfig 按“命令行显式参数 > 环境变量 > 持久化配置”解析主/备上游代理。
+// 当在更高优先级显式将主代理设为 direct/none/空串且同级未显式指定备用代理时，
+// 自动清除从低优先级继承的备用代理，避免 --upstream-proxy direct 与环境变量里的备用代理冲突。
+func resolveUpstreamConfig(persisted upstream.Config, fs *flag.FlagSet, primaryFlag, fallbackFlag string) upstream.Config {
+	visited := map[string]bool{}
+	if fs != nil {
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	}
+	primary := strings.TrimSpace(persisted.Primary)
+	fallback := strings.TrimSpace(persisted.Fallback)
+
+	envPrimary, hasEnvPrimary := os.LookupEnv("AGY_ROTATE_UPSTREAM_PROXY")
+	envFallback, hasEnvFallback := os.LookupEnv("AGY_ROTATE_FALLBACK_PROXY")
+	envPrimarySet := hasEnvPrimary && strings.TrimSpace(envPrimary) != ""
+	envFallbackSet := hasEnvFallback && strings.TrimSpace(envFallback) != ""
+	if envPrimarySet {
+		primary = envPrimary
+	}
+	if envFallbackSet {
+		fallback = envFallback
+	}
+	if envPrimarySet && !envFallbackSet && upstream.IsDirectValue(primary) {
+		fallback = ""
+	}
+
+	primaryFlagSet := visited["upstream-proxy"]
+	fallbackFlagSet := visited["fallback-proxy"]
+	if primaryFlagSet {
+		primary = primaryFlag
+	}
+	if fallbackFlagSet {
+		fallback = fallbackFlag
+	}
+	if primaryFlagSet && !fallbackFlagSet && upstream.IsDirectValue(primary) {
+		fallback = ""
+	}
+	return upstream.Config{Primary: primary, Fallback: fallback}
 }

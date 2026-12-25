@@ -12,10 +12,13 @@ import (
 	"github.com/riba2534/agy-rotate/internal/gateway"
 	"github.com/riba2534/agy-rotate/internal/googleapi"
 	"github.com/riba2534/agy-rotate/internal/oauthprofile"
+	"github.com/riba2534/agy-rotate/internal/upstream"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func cmdSetup(ctx context.Context, args []string) error {
@@ -31,6 +34,8 @@ func cmdSetup(ctx context.Context, args []string) error {
 	proxyPort := fs.Int("proxy-port", envInt("AGY_ROTATE_PROXY_PORT", defaultProxyPort), "代理端口")
 	webBind := fs.String("web-bind", envOr("AGY_ROTATE_WEB_BIND", "127.0.0.1"), "看板宿主机绑定地址")
 	proxyBind := fs.String("proxy-bind", envOr("AGY_ROTATE_PROXY_BIND", "127.0.0.1"), "代理宿主机绑定地址")
+	upstreamProxy := fs.String("upstream-proxy", "", "上游出网代理地址（写入 .env，支持 http/https/socks5/socks5h，direct 清除）")
+	fallbackProxy := fs.String("fallback-proxy", "", "备用上游出网代理地址（写入 .env，主代理预写建连失败时回退，direct 清除）")
 	_ = fs.Parse(args)
 
 	if err := os.MkdirAll(filepath.Join(*dir, "data"), 0o700); err != nil {
@@ -41,6 +46,34 @@ func cmdSetup(ctx context.Context, args []string) error {
 	}
 	envPath := filepath.Join(*dir, ".env")
 	env := readEnvFile(envPath)
+	upstreamCfg := resolveUpstreamConfig(
+		upstream.Config{
+			Primary:  env["AGY_ROTATE_UPSTREAM_PROXY"],
+			Fallback: env["AGY_ROTATE_FALLBACK_PROXY"],
+		},
+		fs, *upstreamProxy, *fallbackProxy,
+	)
+	setupAvoid := []string{
+		net.JoinHostPort(*proxyBind, strconv.Itoa(*proxyPort)),
+		net.JoinHostPort(*webBind, strconv.Itoa(*webPort)),
+		fmt.Sprintf("127.0.0.1:%d", *proxyPort),
+		fmt.Sprintf("127.0.0.1:%d", *webPort),
+	}
+	primaryUpstream, fallbackUpstream, err := upstream.ParseConfig(upstreamCfg, setupAvoid...)
+	if err != nil {
+		return fmt.Errorf("上游代理配置无效: %w", err)
+	}
+	newSetupGoogleClient := func() (*googleapi.Client, error) {
+		c := googleapi.New("")
+		if primaryUpstream != nil {
+			hc, err := upstream.NewHTTPClient(upstreamCfg, 30*time.Second, setupAvoid...)
+			if err != nil {
+				return nil, err
+			}
+			c.HTTP = hc
+		}
+		return c, nil
+	}
 	secret := env["AGY_ROTATE_CLIENT_SECRET"]
 	clientID := strings.TrimSpace(env["AGY_ROTATE_CLIENT_ID"])
 	switch {
@@ -57,7 +90,10 @@ func cmdSetup(ctx context.Context, args []string) error {
 			return fmt.Errorf("找不到 agy，无法探测 client secret（也可以设置环境变量 AGY_ROTATE_CLIENT_SECRET）：%w", err)
 		}
 		fmt.Println("从 agy 二进制探测 OAuth client profile：", bin)
-		c := googleapi.New("")
+		c, err := newSetupGoogleClient()
+		if err != nil {
+			return err
+		}
 		profile, profileErr := oauthprofile.Discover(ctx, c.HTTP, c.TokenURL, bin)
 		if profileErr == nil {
 			secret, clientID = profile.ClientSecret, profile.ClientID
@@ -76,7 +112,10 @@ func cmdSetup(ctx context.Context, args []string) error {
 	// profile 时才从当前 agy 补齐。
 	if secret == "" || clientID == "" {
 		if bin, findErr := googleapi.FindAgyBinary(); findErr == nil {
-			c := googleapi.New("")
+			c, err := newSetupGoogleClient()
+			if err != nil {
+				return err
+			}
 			if profile, profileErr := oauthprofile.Discover(ctx, c.HTTP, c.TokenURL, bin); profileErr == nil {
 				secret, clientID = profile.ClientSecret, profile.ClientID
 				fmt.Println("已根据当前 agy 更新 OAuth client profile")
@@ -89,6 +128,17 @@ func cmdSetup(ctx context.Context, args []string) error {
 	}
 	env["AGY_ROTATE_UID"] = strconv.Itoa(os.Getuid())
 	env["AGY_ROTATE_GID"] = strconv.Itoa(os.Getgid())
+	if primaryUpstream != nil {
+		env["AGY_ROTATE_UPSTREAM_PROXY"] = primaryUpstream.String()
+		if fallbackUpstream != nil {
+			env["AGY_ROTATE_FALLBACK_PROXY"] = fallbackUpstream.String()
+		} else {
+			delete(env, "AGY_ROTATE_FALLBACK_PROXY")
+		}
+	} else {
+		delete(env, "AGY_ROTATE_UPSTREAM_PROXY")
+		delete(env, "AGY_ROTATE_FALLBACK_PROXY")
+	}
 	if *remote {
 		env["AGY_ROTATE_REMOTE_ENABLED"] = "true"
 		if strings.TrimSpace(*publicURL) != "" {
@@ -134,6 +184,9 @@ func cmdSetup(ctx context.Context, args []string) error {
 	composePath := filepath.Join(*dir, "compose.yaml")
 	if err := fsutil.WriteFile(composePath, []byte(compose), 0o644); err != nil {
 		return err
+	}
+	if upstream.IsLoopbackURL(primaryUpstream) || upstream.IsLoopbackURL(fallbackUpstream) {
+		fmt.Fprintf(os.Stderr, "提示：已配置指向本机回环地址的上游代理；若通过 Docker Compose 默认桥接网络运行容器，容器内的 127.0.0.1/localhost 指向容器自身，请按需改用 host.docker.internal 或宿主机可达地址（直接宿主机运行 agy-rotate serve 时可忽略）。\n")
 	}
 	if *remote {
 		fmt.Printf("机器注册 token（只显示这一次）：%s\n", env["AGY_ROTATE_BOOTSTRAP_TOKEN"])

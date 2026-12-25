@@ -16,6 +16,8 @@
 | `AGY_ROTATE_BOOTSTRAP_TOKEN` | `<bootstrap-token>` | 首次机器注册 token |
 | `AGY_ROTATE_SESSION_IDLE` | `30m` | 会话租约空闲时间 |
 | `AGY_ROTATE_ALLOWED_TARGETS` | `daily-cloudcode-pa.googleapis.com` | 允许转发的主机列表 |
+| `AGY_ROTATE_UPSTREAM_PROXY` | `http://127.0.0.1:19852` | 上游出网代理（支持 `http`/`https`/`socks5`/`socks5h`，空值或 `direct` 直连；仅写入 `0600` `.env`，不进 `compose.yaml`） |
+| `AGY_ROTATE_FALLBACK_PROXY` | `socks5h://127.0.0.1:7890` | 备用上游出网代理（须与主代理同配；仅在主代理预写建连失败时回退） |
 
 ## 客户端变量
 
@@ -26,6 +28,8 @@
 | `AGY_ROTATE_BYPASS` | 当前 agy 进程绕过 shim |
 | `AGY_ROTATE_ALLOW_LOGOUT` | 设为 `1` 时允许执行 `agy logout`。默认由 shim 阻止，避免误清除本机 agy 的登录凭据；只拦命令行的 `agy logout`，不拦界面里的 `/logout` |
 | `AGY_ROTATE_SESSION_ID` | 为 shim 指定会话 ID |
+| `AGY_ROTATE_UPSTREAM_PROXY` | `client install`/`status` 和 `agent` 连接中心网关的上游代理（也可由 `client install --upstream-proxy` 写入 `0600` 客户端配置，`--upstream-proxy direct` 可覆盖） |
+| `AGY_ROTATE_FALLBACK_PROXY` | 连接中心网关的备用上游代理（须与主代理同配，主代理预写建连失败时回退） |
 
 ## 可选的终端 endpoint
 

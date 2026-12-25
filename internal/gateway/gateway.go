@@ -62,6 +62,8 @@ type Config struct {
 	MaxBody        int64
 	SessionIdle    time.Duration
 	PublicEnabled  bool
+	Transport      http.RoundTripper                                                 // 转发上游用；为 nil 时沿用 proxy 默认直连配置
+	Dial           func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道上游用；为 nil 时默认直连
 	Log            *slog.Logger
 }
 
@@ -121,14 +123,18 @@ func New(cfg Config) (*Gateway, error) {
 			return nil, err
 		}
 	}
-	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	dial := cfg.Dial
+	if dial == nil {
+		dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		dial = dialer.DialContext
+	}
 	return &Gateway{
 		cfg:       cfg,
 		allowed:   allowed,
 		log:       cfg.Log,
-		dial:      dialer.DialContext,
+		dial:      dial,
 		registrar: registrar,
-		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Log: cfg.Log}),
+		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Transport: cfg.Transport, Dial: dial, Log: cfg.Log}),
 	}, nil
 }
 

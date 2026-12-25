@@ -19,6 +19,7 @@ import (
 	"github.com/riba2534/agy-rotate/deploy"
 	"github.com/riba2534/agy-rotate/internal/certs"
 	"github.com/riba2534/agy-rotate/internal/client"
+	"github.com/riba2534/agy-rotate/internal/upstream"
 )
 
 func cmdClient(ctx context.Context, args []string) error {
@@ -31,7 +32,7 @@ func cmdClient(ctx context.Context, args []string) error {
 	case "uninstall":
 		return cmdClientUninstall(ctx)
 	case "status":
-		return cmdClientStatus(ctx)
+		return cmdClientStatus(ctx, args[1:])
 	default:
 		return fmt.Errorf("未知 client 操作 %q", args[0])
 	}
@@ -46,8 +47,19 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	real := fs.String("real", "", "原版 agy 路径")
 	dir := fs.String("dir", shimDir(), "shim 安装目录")
 	endpoint := fs.Bool("endpoint", false, "终端通过 CLOUD_CODE_URL 接入本地 agent，跳过 CA 安装")
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（写入客户端配置，支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（写入客户端配置，direct 清除）")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	upstreamCfg := resolveUpstreamConfig(upstream.Config{}, fs, *upstreamProxy, *fallbackProxy)
+	primaryUpstream, fallbackUpstream, err := upstream.ParseConfig(upstreamCfg)
+	if err != nil {
+		return fmt.Errorf("client install: 上游代理配置无效：%w", err)
+	}
+	hc, err := remoteHTTPClient(upstreamCfg)
+	if err != nil {
+		return fmt.Errorf("client install: %w", err)
 	}
 	if strings.TrimSpace(*server) == "" {
 		return errors.New("client install: 需要 --server")
@@ -77,13 +89,20 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 		MachineID    string `json:"machine_id"`
 		MachineToken string `json:"machine_token"`
 	}
-	if err := remoteRegister(ctx, *server, *token, *name, &out); err != nil {
+	if err := remoteRegister(ctx, hc, *server, *token, *name, &out); err != nil {
 		return err
 	}
 	if out.MachineID == "" || out.MachineToken == "" {
 		return errors.New("client install: 注册响应缺少 machine_id 或 machine_token")
 	}
-	if err := client.Save(client.Config{Server: *server, MachineID: out.MachineID, Name: *name}, out.MachineToken); err != nil {
+	savedCfg := client.Config{Server: *server, MachineID: out.MachineID, Name: *name}
+	if primaryUpstream != nil {
+		savedCfg.UpstreamProxy = primaryUpstream.String()
+		if fallbackUpstream != nil {
+			savedCfg.FallbackProxy = fallbackUpstream.String()
+		}
+	}
+	if err := client.Save(savedCfg, out.MachineToken); err != nil {
 		return err
 	}
 	mode := "direct"
@@ -155,14 +174,17 @@ func prepareClientCABundle(dir string) error {
 	return os.WriteFile(filepath.Join(dir, "ca-bundle.pem"), bundle, 0o600)
 }
 
-func remoteRegister(ctx context.Context, server, token, name string, out any) error {
+func remoteRegister(ctx context.Context, hc *http.Client, server, token, name string, out any) error {
+	if hc == nil {
+		hc = remoteHTTP
+	}
 	b, _ := json.Marshal(map[string]string{"token": strings.TrimSpace(token), "name": strings.TrimSpace(name)})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(server, "/")+"/gateway/v1/register", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := remoteHTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("连接中心网关失败：%w", err)
 	}
@@ -192,17 +214,28 @@ func cmdClientUninstall(_ context.Context) error {
 	return nil
 }
 
-func cmdClientStatus(ctx context.Context) error {
+func cmdClientStatus(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("client status", flag.ContinueOnError)
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（direct 清除）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	cfg, token, err := client.Load()
 	if err != nil {
 		return fmt.Errorf("读取客户端配置：%w", err)
+	}
+	upstreamCfg := resolveUpstreamConfig(upstream.Config{Primary: cfg.UpstreamProxy, Fallback: cfg.FallbackProxy}, fs, *upstreamProxy, *fallbackProxy)
+	hc, err := remoteHTTPClient(upstreamCfg)
+	if err != nil {
+		return fmt.Errorf("client status: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.Server+"/gateway/v1/health", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := remoteHTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -222,10 +255,13 @@ func cmdAgent(ctx context.Context, args []string) error {
 	session := fs.String("session", "", "会话 ID")
 	listen := fs.String("listen", "127.0.0.1:0", "本地监听地址")
 	caDir := fs.String("ca-dir", client.Dir(), "本地 CA 和客户端配置目录")
+	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
+	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（direct 清除）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, token, loadErr := client.Load()
+	var persistedUpstream upstream.Config
 	if loadErr == nil {
 		if *server == "" {
 			*server = cfg.Server
@@ -233,6 +269,20 @@ func cmdAgent(ctx context.Context, args []string) error {
 		if *tokenFile == "" {
 			*tokenFile = client.TokenPath()
 		}
+		persistedUpstream = upstream.Config{Primary: cfg.UpstreamProxy, Fallback: cfg.FallbackProxy}
+	}
+	upstreamCfg := resolveUpstreamConfig(persistedUpstream, fs, *upstreamProxy, *fallbackProxy)
+	primaryUpstream, _, err := upstream.ParseConfig(upstreamCfg, *listen)
+	if err != nil {
+		return fmt.Errorf("agent: 上游代理配置无效：%w", err)
+	}
+	var agentHTTP *http.Client
+	if primaryUpstream != nil {
+		tr, err := upstream.NewTransport(upstreamCfg, 10*time.Minute, *listen)
+		if err != nil {
+			return fmt.Errorf("agent: 初始化上游代理失败：%w", err)
+		}
+		agentHTTP = &http.Client{Timeout: 0, Transport: tr}
 	}
 	if *tokenFile != "" {
 		if b, err := os.ReadFile(*tokenFile); err == nil {
@@ -252,7 +302,7 @@ func cmdAgent(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	a, err := client.NewAgent(client.AgentConfig{Server: *server, Token: token, Session: *session, Listen: *listen, CADir: *caDir})
+	a, err := client.NewAgent(client.AgentConfig{Server: *server, Token: token, Session: *session, Listen: *listen, CADir: *caDir, HTTP: agentHTTP})
 	if err != nil {
 		return err
 	}
@@ -260,6 +310,17 @@ func cmdAgent(ctx context.Context, args []string) error {
 }
 
 var remoteHTTP = &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true}}
+
+func remoteHTTPClient(cfg upstream.Config) (*http.Client, error) {
+	primary, _, err := upstream.ParseConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("上游代理配置无效：%w", err)
+	}
+	if primary == nil {
+		return remoteHTTP, nil
+	}
+	return upstream.NewHTTPClient(cfg, 60*time.Second)
+}
 
 func trustClientCA(path string) error {
 	switch runtime.GOOS {

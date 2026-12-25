@@ -650,3 +650,92 @@ func TestNewValidatesAtomicSettingsStore(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayUsesConfiguredTransportAndDial(t *testing.T) {
+	machines := &fakeMachines{byHash: map[string]model.Machine{}}
+	token := registerTestMachine(machines)
+
+	var transportHits int
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		transportHits++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"via":"custom-transport"}`)),
+			Request:    r,
+		}, nil
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.WriteString(c, "via-custom-dial")
+	}()
+
+	var dialHits int
+	customDial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		dialHits++
+		var d net.Dialer
+		return d.DialContext(ctx, network, ln.Addr().String())
+	}
+
+	g, err := New(Config{
+		Rotator:       fakeRotator{},
+		Machines:      machines,
+		PublicEnabled: true,
+		Transport:     tr,
+		Dial:          customDial,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(g.Handler())
+	t.Cleanup(srv.Close)
+
+	// 1. /gateway/v1/forward 经由 cfg.Transport
+	fwdReq, err := http.NewRequest(http.MethodPost, srv.URL+"/gateway/v1/forward", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwdReq.Header.Set("Authorization", "Bearer "+token)
+	fwdReq.Header.Set("X-Agy-Session", "s-transport")
+	fwdReq.Header.Set("X-Agy-Target-Host", "daily-cloudcode-pa.googleapis.com")
+	fwdReq.Header.Set("X-Agy-Target-Path", "/v1internal:generateContent")
+	fwdResp, err := srv.Client().Do(fwdReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwdBody, _ := io.ReadAll(fwdResp.Body)
+	fwdResp.Body.Close()
+	if fwdResp.StatusCode != http.StatusOK || !strings.Contains(string(fwdBody), "custom-transport") || transportHits != 1 {
+		t.Fatalf("forward status=%d body=%s transportHits=%d", fwdResp.StatusCode, fwdBody, transportHits)
+	}
+
+	// 2. /gateway/v1/tunnel 经由 cfg.Dial
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	tunReq, err := http.NewRequest(http.MethodPost, srv.URL+"/gateway/v1/tunnel", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunReq.Header.Set("Authorization", "Bearer "+token)
+	tunReq.Header.Set("X-Agy-Session", "s-dial")
+	tunReq.Header.Set("X-Agy-Tunnel-Addr", "www.googleapis.com:443")
+	tunResp, err := srv.Client().Do(tunReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunBody, _ := io.ReadAll(tunResp.Body)
+	tunResp.Body.Close()
+	if tunResp.StatusCode != http.StatusOK || string(tunBody) != "via-custom-dial" || dialHits != 1 {
+		t.Fatalf("tunnel status=%d body=%q dialHits=%d", tunResp.StatusCode, tunBody, dialHits)
+	}
+}
