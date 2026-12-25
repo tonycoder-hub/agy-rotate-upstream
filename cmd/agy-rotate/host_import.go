@@ -29,9 +29,11 @@ func cmdImport(ctx context.Context, args []string) error {
 	notesPath := fs.String("notes", "", "备注文件：JSON 对象 {邮箱: 备注}")
 	exclude := fs.String("exclude", "", "不导入的邮箱，逗号分隔")
 	only := fs.String("only", "", "只导入这些邮箱，逗号分隔")
+	fromHakimi := fs.Bool("hakimi", false, "从本机 macOS 哈基米钥匙串 Vault（antigravity-hakimi-accounts）内存直读导入，零明文落盘")
+	hakimiProfiles := fs.String("hakimi-profiles", "", "可选：自定义哈基米 account-profiles-v1.json 路径")
 	_ = fs.Parse(args)
-	if fs.NArg() != 1 {
-		return errors.New("用法：agy-rotate import [--notes 文件] [--exclude 邮箱,…] [--only 邮箱,…] <数据目录>")
+	if !*fromHakimi && fs.NArg() != 1 {
+		return errors.New("用法：agy-rotate import [--notes 文件] [--exclude 邮箱,…] [--only 邮箱,…] <数据目录> | agy-rotate import --hakimi [--only 邮箱,…]")
 	}
 	notes := map[string]string{}
 	if *notesPath != "" {
@@ -45,39 +47,49 @@ func cmdImport(ctx context.Context, args []string) error {
 	}
 	skip, keep := emailSet(*exclude), emailSet(*only)
 
-	files, err := filepath.Glob(filepath.Join(fs.Arg(0), "accounts", "*.token.json"))
-	if err != nil {
-		return err
-	}
-	if len(files) == 0 {
-		return fmt.Errorf("%s/accounts 下没有 *.token.json", fs.Arg(0))
-	}
-	var items []model.ImportItem
-	for _, f := range files {
-		var tf p0TokenFile
-		b, err := os.ReadFile(f)
+	var (
+		items []model.ImportItem
+		err   error
+	)
+	if *fromHakimi {
+		items, err = readHakimiVaultItems(ctx, *hakimiProfiles, skip, keep, notes)
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(b, &tf); err != nil {
-			return fmt.Errorf("%s：%w", filepath.Base(f), err)
+	} else {
+		files, globErr := filepath.Glob(filepath.Join(fs.Arg(0), "accounts", "*.token.json"))
+		if globErr != nil {
+			return globErr
 		}
-		email := strings.ToLower(strings.TrimSpace(tf.IDTokenEmail))
-		if email == "" {
-			email = strings.ToLower(strings.TrimSuffix(filepath.Base(f), ".token.json"))
+		if len(files) == 0 {
+			return fmt.Errorf("%s/accounts 下没有 *.token.json", fs.Arg(0))
 		}
-		if skip[email] || (len(keep) > 0 && !keep[email]) {
-			continue
+		for _, f := range files {
+			var tf p0TokenFile
+			b, rerr := os.ReadFile(f)
+			if rerr != nil {
+				return rerr
+			}
+			if jerr := json.Unmarshal(b, &tf); jerr != nil {
+				return fmt.Errorf("%s：%w", filepath.Base(f), jerr)
+			}
+			email := strings.ToLower(strings.TrimSpace(tf.IDTokenEmail))
+			if email == "" {
+				email = strings.ToLower(strings.TrimSuffix(filepath.Base(f), ".token.json"))
+			}
+			if skip[email] || (len(keep) > 0 && !keep[email]) {
+				continue
+			}
+			if tf.Token.RefreshToken == "" {
+				fmt.Println("跳过（没有 refresh_token）：", email)
+				continue
+			}
+			it := model.ImportItem{Email: email, RefreshToken: tf.Token.RefreshToken, AccessToken: tf.Token.AccessToken, Note: notes[email]}
+			if t, perr := time.Parse(time.RFC3339Nano, tf.Token.Expiry); perr == nil {
+				it.AccessExpiry = t
+			}
+			items = append(items, it)
 		}
-		if tf.Token.RefreshToken == "" {
-			fmt.Println("跳过（没有 refresh_token）：", email)
-			continue
-		}
-		it := model.ImportItem{Email: email, RefreshToken: tf.Token.RefreshToken, AccessToken: tf.Token.AccessToken, Note: notes[email]}
-		if t, err := time.Parse(time.RFC3339Nano, tf.Token.Expiry); err == nil {
-			it.AccessExpiry = t
-		}
-		items = append(items, it)
 	}
 	if len(items) == 0 {
 		return errors.New("筛选后没有要导入的账号")

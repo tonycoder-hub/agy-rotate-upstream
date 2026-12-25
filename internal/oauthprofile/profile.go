@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -78,7 +79,7 @@ func Discover(ctx context.Context, hc *http.Client, tokenURL, binaryPath string)
 }
 
 func DiscoverAgy(ctx context.Context, hc *http.Client, tokenURL string) (Profile, error) {
-	path, err := FindAgyBinary()
+	path, err := FindOAuthBinary()
 	if err != nil {
 		return Profile{}, err
 	}
@@ -88,6 +89,43 @@ func DiscoverAgy(ctx context.Context, hc *http.Client, tokenURL string) (Profile
 	}
 	p.AgyPath = path
 	return p, nil
+}
+
+// FindOAuthBinary 先在 PATH 查找原版 agy，未找到时回退到常见路径与桌面端 language_server。
+func FindOAuthBinary() (string, error) {
+	path, err := FindAgyBinary()
+	if err == nil {
+		return path, nil
+	}
+	if fb := findDesktopFallbackBinary(); fb != "" {
+		return fb, nil
+	}
+	return "", err
+}
+
+func findDesktopFallbackBinary() string {
+	var cands []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, ".local", "bin", "agy"))
+	}
+	if runtime.GOOS == "darwin" {
+		cands = append(cands,
+			"/Applications/哈基米.app/Contents/Resources/bin/language_server",
+			"/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+		)
+	}
+	for _, p := range cands {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			continue
+		}
+		return resolved
+	}
+	return ""
 }
 
 func FindAgyBinary() (string, error) {

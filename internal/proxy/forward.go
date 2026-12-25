@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/riba2534/agy-rotate/internal/certs"
+	"github.com/riba2534/agy-rotate/internal/lease"
 	"github.com/riba2534/agy-rotate/internal/model"
 )
 
@@ -84,11 +86,52 @@ func (p *proxy) forward(w http.ResponseWriter, r *http.Request, host, via string
 	}
 	if b := bytes.TrimSpace(body); len(b) > 0 && b[0] == '{' && json.Unmarshal(b, &c.fields) == nil {
 		json.Unmarshal(c.fields["model"], &c.modelID)
+		if p.cfg.CompatRouting && c.modelID == "" && len(c.fields["request"]) > 0 {
+			var nested struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(c.fields["request"], &nested) == nil {
+				c.modelID = nested.Model
+			}
+		}
 	}
-	if c.method == "streamGenerateContent" || c.method == "generateContent" {
+	if p.cfg.CompatRouting {
+		if isCompatGenerationMethod(c.method) {
+			c.group = model.GroupForModelCompat(c.modelID)
+		}
+	} else if c.method == "streamGenerateContent" || c.method == "generateContent" {
 		c.group = model.GroupForModel(c.modelID)
 	}
+	if r.Method == http.MethodPost && c.host == certs.DailyHost && c.method == "retrieveUserQuotaSummary" && p.cfg.CompositeQuota != nil && !lease.HasIdentity(r.Context()) {
+		if dto, ok := p.cfg.CompositeQuota(r.Context()); ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(dto)
+			return
+		}
+	}
 	c.run(w)
+}
+
+func isCompatGenerationMethod(method string) bool {
+	switch method {
+	case "streamGenerateContent", "generateContent", "internalAtomicAgenticChat",
+		"streamGenerateChat", "generateChat", "generateCode", "completeCode":
+		return true
+	}
+	return false
+}
+
+// isSafeReadOnlyMethod 返回允许在网络错误后安全换号重试的只读接口白名单。
+func isSafeReadOnlyMethod(method string) bool {
+	switch method {
+	case "loadCodeAssist", "retrieveUserQuotaSummary", "retrieveUserQuota",
+		"fetchAvailableModels", "fetchUserInfo", "fetchAdminControls",
+		"listExperiments", "getCodeAssistGlobalUserSetting", "countTokens":
+		return true
+	}
+	return false
 }
 
 // originForm 判断请求行是否为 origin-form（"/path?query"）。MITM 连接里客户端可以写
@@ -186,7 +229,9 @@ func (c *call) run(w http.ResponseWriter) {
 			a.Err = err.Error()
 			c.logAttempt(a)
 			netErrs++
-			if c.report(ctx, a) && netErrs <= maxNetRetries && try < c.p.cfg.MaxTries {
+			switchAccount := c.report(ctx, a)
+			allowNetRetry := !c.p.cfg.StrictNonIdempotent || isSafeReadOnlyMethod(c.method)
+			if allowNetRetry && switchAccount && netErrs <= maxNetRetries && try < c.p.cfg.MaxTries {
 				tried = append(tried, lease.Email)
 				continue
 			}

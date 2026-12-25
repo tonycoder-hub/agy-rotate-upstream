@@ -48,5 +48,15 @@ func (p *Pool) leaseAccount(email string, group model.Group, now time.Time) (str
 	if why != "" {
 		return "", fmt.Errorf("账号 %s 不可用：%s", email, why)
 	}
+	if p.cfg.AllowFree && group != "" && a.IsFree() && p.manualPin[group] != email {
+		for _, cand := range p.accounts {
+			if !cand.IsPaid() {
+				continue
+			}
+			if rem, w := p.eligible(cand.Email, group, nil, now); w == "" && rem > p.threshold {
+				return "", fmt.Errorf("付费账号 %s 已恢复可用，释放免费兜底租约 %s", cand.Email, email)
+			}
+		}
+	}
 	return a.Project, nil
 }

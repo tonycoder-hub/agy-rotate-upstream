@@ -27,6 +27,9 @@ type ComposeParams struct {
 	RemoteEnabled  bool
 	SessionIdle    string
 	AllowedTargets string
+	HakimiMode     bool
+	AllowFree      *bool // nil=未指定（不写入）；non-nil 显式写入 "true" 或 "false"
+	QuotaMode      string
 }
 
 // ShimParams 是 agy 包装脚本模板参数。
@@ -37,6 +40,8 @@ type ShimParams struct {
 	RemoteMode      bool   // true：通过客户端 agent 连接中心网关
 	ClientConfigDir string // 远程客户端配置目录
 	AgentBinary     string // 远程 agent 使用的 agy-rotate 二进制
+	HakimiMode      bool   // true：哈基米兼容模式（保护 logout、零 MITM endpoint、远程走常驻 agent）
+	AICodeAddr      string // 可选：仅当显式启用 AICODE_ENDPOINT_URL 转发时设置
 }
 
 const TerminalModeEndpoint = "endpoint"
@@ -64,6 +69,10 @@ func ParseShim(script []byte) (p ShimParams, ok bool) {
 			p.ClientConfigDir = unshq(v)
 		case "AGENT_BINARY":
 			p.AgentBinary = unshq(v)
+		case "HAKIMI_MODE":
+			p.HakimiMode = unshq(v) == "1"
+		case "AICODE_PROXY":
+			p.AICodeAddr = unshq(v)
 		}
 	}
 	return p, true
@@ -101,7 +110,10 @@ func unshq(s string) string {
 }
 
 func render(text string, data any) (string, error) {
-	t, err := template.New("").Funcs(template.FuncMap{"shq": shq}).Parse(text)
+	t, err := template.New("").Funcs(template.FuncMap{
+		"shq":     shq,
+		"boolVal": func(p *bool) bool { return p != nil && *p },
+	}).Parse(text)
 	if err != nil {
 		return "", err
 	}

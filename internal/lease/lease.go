@@ -29,6 +29,12 @@ func identityFrom(ctx context.Context) (Identity, bool) {
 	return id, ok && id.MachineID != "" && id.SessionID != ""
 }
 
+// HasIdentity 报告 ctx 是否携带了远程会话身份。
+func HasIdentity(ctx context.Context) bool {
+	_, ok := identityFrom(ctx)
+	return ok
+}
+
 // AccountLeaser 是 pool.Pool 提供的指定账号租约接口。
 type AccountLeaser interface {
 	LeaseFor(context.Context, string, model.Group) (model.Lease, error)

@@ -49,14 +49,15 @@ const usage = `agy-rotate：agy 多账号池（自动换号 + Web 看板）
 
 宿主机：
   setup                 生成 ~/.config/agy-rotate-docker（compose.yaml、.env、data/）
-  import <目录>         从验证程序的数据目录导入账号（accounts/*.token.json）
+  import <目录>         从验证程序的数据目录导入账号（accounts/*.token.json）；加 --hakimi 可从 macOS 哈基米钥匙串导入
   login                 在浏览器里授权一个新账号
   status                列出账号状态和剩余额度
   ca trust|untrust      把本地 CA 加入/移出系统信任（macOS，会弹出系统密码框）
-  shim install|uninstall  安装/卸载 ~/.local/bin/agy 包装脚本
+  shim install|uninstall  安装/卸载 agy 包装脚本（--hakimi 使用独立目录与零 MITM 模式）
   doctor                检查服务、代理、CA 信任和包装脚本
   client install|uninstall|status  安装、卸载或检查远程网关客户端
   agent                 运行远程网关本地 agent
+  hakimi env|launch     哈基米桌面端接入与沙盒隔离启动工具
   version               打印版本
 
 服务地址默认 http://127.0.0.1:18120（看板）和 127.0.0.1:18121（代理），
@@ -96,6 +97,8 @@ func main() {
 		err = cmdClient(ctx, args)
 	case "agent":
 		err = cmdAgent(ctx, args)
+	case "hakimi":
+		err = cmdHakimi(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -181,16 +184,71 @@ func cmdServe(ctx context.Context, args []string) error {
 	proxyAddr := fs.String("proxy-addr", envOr("AGY_ROTATE_PROXY_ADDR", fmt.Sprintf("127.0.0.1:%d", defaultProxyPort)), "agy 连接代理用的地址（只用于页面说明）")
 	upstreamProxy := fs.String("upstream-proxy", "", "上游出网代理地址（支持 http/https/socks5/socks5h，direct 表示直连）")
 	fallbackProxy := fs.String("fallback-proxy", "", "备用上游出网代理地址（主代理预写建连失败时回退，direct 清除）")
+	hakimiMode := fs.Bool("hakimi", envBool("AGY_ROTATE_HAKIMI", false), "启用哈基米兼容模式（允许 Free 混池、严格非幂等保护等，可由细分参数覆盖）")
+	allowFree := fs.Bool("allow-free", false, "允许已确认的免费档账号加入账号池（Paid 优先，Free 兜底 Gemini）")
+	quotaMode := fs.String("quota-mode", "", "retrieveUserQuotaSummary 响应模式：default（默认透传）或 composite（本机合成活跃分组额度）")
+	aicodeListen := fs.String("aicode", envOr("AGY_ROTATE_AICODE_LISTEN", ""), "可选：为 AICODE_ENDPOINT_URL 单独开启的本机回环监听地址（默认关闭）")
 	_ = fs.Parse(args)
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	remoteEnabled := envBool("AGY_ROTATE_REMOTE_ENABLED", false)
 	sessionIdle := envDuration("AGY_ROTATE_SESSION_IDLE", 30*time.Minute)
 	allowedTargets := envCSV("AGY_ROTATE_ALLOWED_TARGETS", certs.DailyHost)
+
+	// 严格优先级：显式 CLI 参数 > 环境变量 > --hakimi 预设 > 原始默认值
+	effectiveAllowFree := *hakimiMode
+	if _, ok := os.LookupEnv("AGY_ROTATE_ALLOW_FREE"); ok {
+		effectiveAllowFree = envBool("AGY_ROTATE_ALLOW_FREE", effectiveAllowFree)
+	}
+	if visited["allow-free"] {
+		effectiveAllowFree = *allowFree
+	}
+	effectiveQuotaMode := "default"
+	if v := strings.TrimSpace(os.Getenv("AGY_ROTATE_QUOTA_MODE")); v != "" {
+		effectiveQuotaMode = v
+	}
+	if visited["quota-mode"] {
+		effectiveQuotaMode = strings.TrimSpace(*quotaMode)
+	}
+	switch strings.ToLower(effectiveQuotaMode) {
+	case "", "default":
+		effectiveQuotaMode = "default"
+	case "composite":
+		effectiveQuotaMode = "composite"
+	default:
+		return fmt.Errorf("无效的 --quota-mode %q（仅支持 default 或 composite）", effectiveQuotaMode)
+	}
+	effectiveStrictNonIdempotent := *hakimiMode
+	if _, ok := os.LookupEnv("AGY_ROTATE_STRICT_NON_IDEMPOTENT"); ok {
+		effectiveStrictNonIdempotent = envBool("AGY_ROTATE_STRICT_NON_IDEMPOTENT", effectiveStrictNonIdempotent)
+	}
+
+	if strings.TrimSpace(*aicodeListen) != "" {
+		validated, err := validateLoopbackListenAddr(*aicodeListen, "--aicode")
+		if err != nil {
+			return err
+		}
+		*aicodeListen = validated
+		hasAICode := false
+		for _, h := range allowedTargets {
+			if strings.EqualFold(h, "aicode.googleapis.com") {
+				hasAICode = true
+				break
+			}
+		}
+		if !hasAICode {
+			allowedTargets = append(allowedTargets, "aicode.googleapis.com")
+		}
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 
 	upstreamCfg := resolveUpstreamConfig(upstream.Config{}, fs, *upstreamProxy, *fallbackProxy)
 	avoidListen := []string{*proxyListen, *webListen, *proxyAddr}
+	if strings.TrimSpace(*aicodeListen) != "" {
+		avoidListen = append(avoidListen, strings.TrimSpace(*aicodeListen))
+	}
 	primaryUpstream, fallbackUpstream, err := upstream.ParseConfig(upstreamCfg, avoidListen...)
 	if err != nil {
 		return fmt.Errorf("上游代理配置无效: %w", err)
@@ -252,7 +310,7 @@ func cmdServe(ctx context.Context, args []string) error {
 		}
 		log.Info("已启用上游出网代理", logAttrs...)
 	}
-	p, err := pool.New(st, api, pool.Config{}, log)
+	p, err := pool.New(st, api, pool.Config{AllowFree: effectiveAllowFree}, log)
 	if err != nil {
 		return fmt.Errorf("初始化账号池: %w", err)
 	}
@@ -287,17 +345,19 @@ func cmdServe(ctx context.Context, args []string) error {
 			return fmt.Errorf("初始化远程会话调度: %w", err)
 		}
 		gatewayServer, err = gateway.New(gateway.Config{
-			Rotator:        p,
-			Sessions:       sessions,
-			Machines:       st,
-			Settings:       st,
-			BootstrapToken: bootstrapToken,
-			AllowedHosts:   allowedTargets,
-			SessionIdle:    sessionIdle,
-			PublicEnabled:  true,
-			Transport:      upstreamTransport,
-			Dial:           upstreamDial,
-			Log:            log,
+			Rotator:             p,
+			Sessions:            sessions,
+			Machines:            st,
+			Settings:            st,
+			BootstrapToken:      bootstrapToken,
+			AllowedHosts:        allowedTargets,
+			SessionIdle:         sessionIdle,
+			PublicEnabled:       true,
+			Transport:           upstreamTransport,
+			Dial:                upstreamDial,
+			StrictNonIdempotent: effectiveStrictNonIdempotent,
+			CompatRouting:       *hakimiMode || effectiveAllowFree,
+			Log:                 log,
 		})
 		if err != nil {
 			return fmt.Errorf("初始化远程网关: %w", err)
@@ -305,9 +365,22 @@ func cmdServe(ctx context.Context, args []string) error {
 		gatewayAdmin = gateway.AdminHandler(gateway.AdminConfig{Registry: st, Settings: st, Sessions: sessions})
 	}
 
+	proxyCfg := proxy.Config{
+		Rotator:             p,
+		CA:                  ca,
+		Transport:           upstreamTransport,
+		Dial:                upstreamDial,
+		StrictNonIdempotent: effectiveStrictNonIdempotent,
+		CompatRouting:       *hakimiMode || effectiveAllowFree,
+		Log:                 log,
+	}
+	if effectiveQuotaMode == "composite" {
+		proxyCfg.CompositeQuota = p.CompositeQuotaSummary
+	}
+	proxyHandler := proxy.New(proxyCfg)
 	proxySrv := &http.Server{
 		Addr:              *proxyListen,
-		Handler:           proxy.New(proxy.Config{Rotator: p, CA: ca, Transport: upstreamTransport, Dial: upstreamDial, Log: log}),
+		Handler:           proxyHandler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
@@ -335,26 +408,46 @@ func cmdServe(ctx context.Context, args []string) error {
 		IdleTimeout:       2 * time.Minute,
 	}
 
+	servers := []*http.Server{proxySrv, webSrv}
+	if addr := strings.TrimSpace(*aicodeListen); addr != "" {
+		aicodeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				http.Error(w, "aicode endpoint does not support CONNECT", http.StatusMethodNotAllowed)
+				return
+			}
+			proxyHandler.ServeHTTP(w, r.WithContext(proxy.WithTargetHost(r.Context(), "aicode.googleapis.com")))
+		})
+		servers = append(servers, &http.Server{
+			Addr:              addr,
+			Handler:           aicodeHandler,
+			ReadHeaderTimeout: 30 * time.Second,
+			IdleTimeout:       5 * time.Minute,
+		})
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errc := make(chan error, 2)
-	for _, srv := range []*http.Server{proxySrv, webSrv} {
+	errc := make(chan error, len(servers))
+	for _, srv := range servers {
 		ln, err := net.Listen("tcp", srv.Addr)
 		if err != nil {
 			return err
 		}
-		go func() {
-			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		go func(s *http.Server, l net.Listener) {
+			if err := s.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errc <- err
 			}
-		}()
+		}(srv, ln)
 	}
 	runDone := make(chan struct{})
 	go func() {
 		p.Run(ctx)
 		close(runDone)
 	}()
-	log.Info("agy-rotate 已启动", "version", version, "web", *webListen, "proxy", *proxyListen, "data", *dataDir)
+	log.Info("agy-rotate 已启动", "version", version, "web", *webListen, "proxy", *proxyListen,
+		"aicode", strings.TrimSpace(*aicodeListen), "hakimi", *hakimiMode,
+		"allow_free", effectiveAllowFree, "quota_mode", effectiveQuotaMode,
+		"upstream_proxy", primaryUpstream != nil, "data", *dataDir)
 
 	select {
 	case <-ctx.Done():
@@ -362,9 +455,9 @@ func cmdServe(ctx context.Context, args []string) error {
 	}
 	shutdownCtx, done := context.WithTimeout(context.Background(), 8*time.Second) // 短于 docker stop 默认的 10 秒，留时间关闭账号库
 	defer done()
-	for _, srv := range []*http.Server{webSrv, proxySrv} {
-		if srv.Shutdown(shutdownCtx) != nil {
-			_ = srv.Close() // 长流和隧道等不到结束，直接断开
+	for i := len(servers) - 1; i >= 0; i-- {
+		if servers[i].Shutdown(shutdownCtx) != nil {
+			_ = servers[i].Close() // 长流和隧道等不到结束，直接断开
 		}
 	}
 	// 等账号池的后台任务写完再关库（deferred st.Close）。

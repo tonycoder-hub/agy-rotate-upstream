@@ -42,6 +42,7 @@ func (p *Pool) Pick(ctx context.Context, group model.Group, exclude []string) (m
 		}
 		if detail != "" {
 			p.saveCurrent(group)
+			p.savePin(group)
 			p.addEvent(model.EventSwitch, email, group, detail)
 		}
 		tok, err := p.Token(ctx, email, false)
@@ -101,6 +102,16 @@ func (p *Pool) eligible(email string, g model.Group, skip map[string]bool, now t
 		return 0, why
 	}
 	a := p.accounts[email]
+	if p.cfg.AllowFree {
+		if g == model.Group3P && !a.IsPaid() {
+			return 0, "仅付费账号支持" + g.Label()
+		}
+		if g != model.Group3P && !a.IsPaid() && !a.IsFree() {
+			return 0, "账号订阅档位不符合混池资格"
+		}
+	} else if a.IsFree() {
+		return 0, "未启用免费号混池，跳过免费账号"
+	}
 	if c, ok := p.cooldowns[cdKey{email, g}]; ok && c.Until.After(now) {
 		return 0, "冷却中（还剩 " + fmtDur(c.Until.Sub(now)) + "）"
 	}
@@ -118,14 +129,43 @@ func (p *Pool) eligible(email string, g model.Group, skip map[string]bool, now t
 }
 
 // chooseAny 为非推理请求选号，调用方持有 p.mu。非推理请求不消耗分组额度，只要求账号本身可用，
-// 不看额度和冷却：优先 current[gemini]，否则取邮箱最小的候选；不改动 current。
+// 不看额度和冷却。默认优先 current[gemini]，否则取邮箱最小的候选；
+// 启用 AllowFree（混池模式）时严格优先已确认的付费账号（IsPaid），未知/试用账号不得进入付费候选集，
+// 仅在无可用付费号时回退到免费号。不改动 current。
 func (p *Pool) chooseAny(skip map[string]bool) string {
-	if cur := p.current[model.GroupGemini]; p.blocked(cur, skip) == "" {
+	if p.cfg.AllowFree {
+		if cur := p.current[model.Group3P]; p.blocked(cur, skip) == "" && p.accounts[cur].IsPaid() {
+			return cur
+		}
+		if cur := p.current[model.GroupGemini]; p.blocked(cur, skip) == "" && p.accounts[cur].IsPaid() {
+			return cur
+		}
+		bestPaid := ""
+		for email, a := range p.accounts {
+			if a.IsPaid() && p.blocked(email, skip) == "" && (bestPaid == "" || email < bestPaid) {
+				bestPaid = email
+			}
+		}
+		if bestPaid != "" {
+			return bestPaid
+		}
+		if cur := p.current[model.GroupGemini]; p.blocked(cur, skip) == "" && p.accounts[cur].IsFree() {
+			return cur
+		}
+		bestFree := ""
+		for email, a := range p.accounts {
+			if a.IsFree() && p.blocked(email, skip) == "" && (bestFree == "" || email < bestFree) {
+				bestFree = email
+			}
+		}
+		return bestFree
+	}
+	if cur := p.current[model.GroupGemini]; p.blocked(cur, skip) == "" && !p.accounts[cur].IsFree() {
 		return cur
 	}
 	best := ""
-	for email := range p.accounts {
-		if p.blocked(email, skip) == "" && (best == "" || email < best) {
+	for email, a := range p.accounts {
+		if !a.IsFree() && p.blocked(email, skip) == "" && (best == "" || email < best) {
 			best = email
 		}
 	}
@@ -134,23 +174,69 @@ func (p *Pool) chooseAny(skip map[string]bool) string {
 
 // choose 为分组 g 选号，调用方持有 p.mu。commit 为 true 时，选中的不是当前账号就切换 current[g]
 // 并返回切换说明；为 false 时只挑选、不改动 current。没有候选时返回空邮箱。
+// 当启用 AllowFree 且存在多个可用账号时，自动切号严格优先已确认的付费号（IsPaid），
+// 付费号均不可用或低于阈值时回退到免费号（IsFree）；自动回退到免费号后若付费号恢复且高于阈值，
+// 会自动切回付费号；用户通过 SetCurrent 手动固定免费号时保持不变直至低于阈值或不可用。
 func (p *Pool) choose(g model.Group, skip map[string]bool, commit bool, now time.Time) (email, detail string) {
 	cur := p.current[g]
 	curRem, why := p.eligible(cur, g, skip, now)
-	if why == "" && curRem > p.threshold {
+	autoFallbackFree := p.cfg.AllowFree && cur != "" && p.accounts[cur] != nil &&
+		p.accounts[cur].IsFree() && p.manualPin[g] != cur
+	if why == "" && curRem > p.threshold && !autoFallbackFree {
 		return cur, ""
 	}
+	pickBest := func(onlyPaid, onlyFree bool) (*model.Account, float64) {
+		var best *model.Account
+		bestRem := 0.0
+		for _, a := range p.accounts {
+			if onlyPaid && !a.IsPaid() {
+				continue
+			}
+			if onlyFree && !a.IsFree() {
+				continue
+			}
+			rem, w := p.eligible(a.Email, g, skip, now)
+			if w != "" {
+				continue
+			}
+			if best == nil || rem > bestRem || rem == bestRem &&
+				(a.LastUsedAt.Before(best.LastUsedAt) || a.LastUsedAt.Equal(best.LastUsedAt) && a.Email < best.Email) {
+				best, bestRem = a, rem
+			}
+		}
+		return best, bestRem
+	}
+
 	var best *model.Account
-	bestRem := 0.0
-	for _, a := range p.accounts {
-		rem, w := p.eligible(a.Email, g, skip, now)
-		if w != "" {
-			continue
+	var bestRem float64
+	if p.cfg.AllowFree {
+		bestPaid, paidRem := pickBest(true, false)
+		// 当前处于自动回退的免费兜底号：仅当付费号恢复到阈值以上时切回，否则若当前免费号仍高于阈值则留在当前号。
+		if autoFallbackFree && why == "" && curRem > p.threshold {
+			if bestPaid != nil && paidRem > p.threshold {
+				if !commit {
+					return bestPaid.Email, ""
+				}
+				p.current[g] = bestPaid.Email
+				delete(p.manualPin, g)
+				to := fmt.Sprintf("%s（%s）", bestPaid.Email, remText(bestPaid, paidRem))
+				return bestPaid.Email, fmt.Sprintf("%s：付费账号已恢复，从免费兜底账号 %s 切回 %s", g.Label(), cur, to)
+			}
+			return cur, ""
 		}
-		if best == nil || rem > bestRem || rem == bestRem &&
-			(a.LastUsedAt.Before(best.LastUsedAt) || a.LastUsedAt.Equal(best.LastUsedAt) && a.Email < best.Email) {
-			best, bestRem = a, rem
+		bestFree, freeRem := pickBest(false, true)
+		switch {
+		case bestPaid != nil && paidRem > p.threshold:
+			best, bestRem = bestPaid, paidRem
+		case bestFree != nil && freeRem > p.threshold:
+			best, bestRem = bestFree, freeRem
+		case bestPaid != nil:
+			best, bestRem = bestPaid, paidRem
+		default:
+			best, bestRem = bestFree, freeRem
 		}
+	} else {
+		best, bestRem = pickBest(false, false)
 	}
 	if best == nil {
 		return "", ""
@@ -159,10 +245,13 @@ func (p *Pool) choose(g model.Group, skip map[string]bool, commit bool, now time
 	if why == "" && bestRem <= p.threshold {
 		return cur, ""
 	}
-	if !commit {
+	if best.Email == cur || !commit {
 		return best.Email, ""
 	}
 	p.current[g] = best.Email
+	if p.manualPin[g] != best.Email {
+		delete(p.manualPin, g)
+	}
 	to := fmt.Sprintf("%s（%s）", best.Email, remText(best, bestRem))
 	if cur == "" {
 		return best.Email, fmt.Sprintf("%s：没有当前账号，选用 %s", g.Label(), to)

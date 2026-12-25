@@ -101,6 +101,23 @@ type Account struct {
 	UpdatedAt     time.Time `json:"updatedAt,omitzero"`
 }
 
+// IsTrial 报告已入池账号是否为试用订阅。
+func (a Account) IsTrial() bool {
+	return strings.Contains(strings.ToLower(a.PaidTier), "trial") ||
+		strings.Contains(strings.ToLower(a.TierID), "trial") ||
+		strings.Contains(strings.ToLower(a.TierName), "trial")
+}
+
+// IsPaid 报告已入池账号是否已确认具有正式付费订阅（非试用、非免费、非未知）。
+func (a Account) IsPaid() bool {
+	return !a.IsTrial() && a.PaidTier != ""
+}
+
+// IsFree 报告已入池账号是否已确认为免费档（无付费订阅，但有明确的 TierID 且非试用）。
+func (a Account) IsFree() bool {
+	return !a.IsTrial() && a.PaidTier == "" && a.TierID != ""
+}
+
 // Cooldown 表示某账号的某个分组在 Until 之前不参与轮换。
 type Cooldown struct {
 	Email  string    `json:"email"`
@@ -165,10 +182,23 @@ type CodeAssist struct {
 	ValidationURL string // 非空表示账号被要求人工验证
 }
 
+// IsTrial 报告账号是否为试用订阅（例如 Google AI Pro · Trial）。
+func (c CodeAssist) IsTrial() bool {
+	return strings.Contains(strings.ToLower(c.PaidTier), "trial") ||
+		strings.Contains(strings.ToLower(c.PaidTierID), "trial") ||
+		strings.Contains(strings.ToLower(c.TierID), "trial") ||
+		strings.Contains(strings.ToLower(c.TierName), "trial")
+}
+
 // IsPaid 报告账号是否有付费订阅（Google AI Pro、Ultra 等）。免费号和试用版返回 false：
 // 试用版与付费版的订阅 ID 相同（都是 g1-pro-tier），只能靠名称里的 "Trial" 区分。
 func (c CodeAssist) IsPaid() bool {
-	return c.PaidTierID != "" && !strings.Contains(strings.ToLower(c.PaidTier), "trial")
+	return !c.IsTrial() && c.PaidTierID != ""
+}
+
+// IsFree 报告账号是否已确认为免费档（无付费订阅、非试用，且上游返回了明确的 TierID，排除订阅信息缺失的未知状态）。
+func (c CodeAssist) IsFree() bool {
+	return !c.IsTrial() && c.PaidTierID == "" && c.TierID != ""
 }
 
 // ImportItem 是批量导入的一条账号（看板 API 与 CLI import 共用）。
@@ -178,6 +208,9 @@ type ImportItem struct {
 	AccessToken  string    `json:"accessToken,omitempty"`
 	AccessExpiry time.Time `json:"accessExpiry,omitzero"`
 	Note         string    `json:"note,omitempty"`
+	TierID       string    `json:"-"` // checkPaid 验证后的订阅档位，仅进程内回填 upsert
+	TierName     string    `json:"-"`
+	PaidTier     string    `json:"-"`
 }
 
 // ImportResult 是批量导入的结果。

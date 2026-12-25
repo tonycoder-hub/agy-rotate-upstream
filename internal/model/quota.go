@@ -16,6 +16,60 @@ func GroupForModel(model string) Group {
 	return GroupGemini
 }
 
+// GroupForModelCompat 在哈基米兼容模式下扩展 3P 模型别名识别（anthropic/openai/opus/sonnet/haiku）。
+func GroupForModelCompat(model string) Group {
+	if GroupForModel(model) == Group3P {
+		return Group3P
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	if strings.HasPrefix(m, "anthropic") || strings.HasPrefix(m, "openai") ||
+		strings.Contains(m, "opus") || strings.Contains(m, "sonnet") || strings.Contains(m, "haiku") {
+		return Group3P
+	}
+	return GroupGemini
+}
+
+// QuotaSummaryWireResponse 是上游 /v1internal:retrieveUserQuotaSummary 的协议 DTO，
+// 字段名（尤其是 remainingFraction）与上游契约严格对齐，避免直接序列化内部 model.Bucket。
+type QuotaSummaryWireResponse struct {
+	Groups []QuotaSummaryWireGroup `json:"groups"`
+}
+
+// QuotaSummaryWireGroup 是协议 DTO 中的单个额度分组。
+type QuotaSummaryWireGroup struct {
+	DisplayName string                   `json:"displayName"`
+	Buckets     []QuotaSummaryWireBucket `json:"buckets"`
+}
+
+// QuotaSummaryWireBucket 是协议 DTO 中的单个额度窗口。
+type QuotaSummaryWireBucket struct {
+	BucketID          string  `json:"bucketId"`
+	Window            string  `json:"window"`
+	ResetTime         string  `json:"resetTime,omitempty"`
+	RemainingFraction float64 `json:"remainingFraction"`
+}
+
+// ToWireGroup 将内部 GroupQuota 转换为上游协议 DTO。
+func (g GroupQuota) ToWireGroup() QuotaSummaryWireGroup {
+	wg := QuotaSummaryWireGroup{
+		DisplayName: g.DisplayName,
+		Buckets:     make([]QuotaSummaryWireBucket, 0, len(g.Buckets)),
+	}
+	for _, b := range g.Buckets {
+		wb := QuotaSummaryWireBucket{
+			BucketID:          b.BucketID,
+			Window:            b.Window,
+			RemainingFraction: b.Remaining,
+		}
+		if !b.ResetTime.IsZero() {
+			wb.ResetTime = b.ResetTime.UTC().Format(time.RFC3339Nano)
+		}
+		wg.Buckets = append(wg.Buckets, wb)
+	}
+	return wg
+}
+
 // GroupFromBucketID 由 bucketId 推出分组：取第一个 "-" 之前的部分，例如 "3p-5h" → Group3P。
 func GroupFromBucketID(bucketID string) Group {
 	prefix, _, _ := strings.Cut(strings.ToLower(bucketID), "-")

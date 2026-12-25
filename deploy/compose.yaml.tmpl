@@ -16,6 +16,15 @@ services:
       AGY_ROTATE_REMOTE_ENABLED: {{if .RemoteEnabled}}true{{else}}false{{end}}
       AGY_ROTATE_SESSION_IDLE: {{.SessionIdle}}
       AGY_ROTATE_ALLOWED_TARGETS: {{.AllowedTargets}}
+{{- if .HakimiMode}}
+      AGY_ROTATE_HAKIMI: "true"
+{{- end}}
+{{- if ne .AllowFree nil}}
+      AGY_ROTATE_ALLOW_FREE: {{if boolVal .AllowFree}}"true"{{else}}"false"{{end}}
+{{- end}}
+{{- if .QuotaMode}}
+      AGY_ROTATE_QUOTA_MODE: {{printf "%q" .QuotaMode}}
+{{- end}}
       TZ: {{.TZ}}
     ports:
       - "{{.WebBind}}:{{.WebPort}}:{{.WebPort}}"

@@ -1,5 +1,5 @@
 #!/bin/sh
-{{- $endpoint := eq .TerminalMode "endpoint" }}
+{{- $endpoint := or (eq .TerminalMode "endpoint") .HakimiMode }}
 # agy-rotate shim
 # 由 `agy-rotate shim install` 生成，卸载用 `agy-rotate shim uninstall`。
 REAL_AGY={{shq .RealAgy}}
@@ -8,6 +8,12 @@ TERMINAL_MODE={{shq .TerminalMode}}
 REMOTE_MODE={{if .RemoteMode}}'1'{{else}}'0'{{end}}
 CLIENT_CONFIG={{shq .ClientConfigDir}}
 AGENT_BINARY={{shq .AgentBinary}}
+{{- if .HakimiMode }}
+HAKIMI_MODE='1'
+{{- end }}
+{{- if .AICodeAddr }}
+AICODE_PROXY={{shq .AICodeAddr}}
+{{- end }}
 {{- if not $endpoint }}
 CLIENT_CA_BUNDLE="$CLIENT_CONFIG/ca-bundle.pem"
 {{- end }}
@@ -21,6 +27,25 @@ fi
 
 # 远程模式每次为一个 agy 进程启动带 session 的本地 agent。
 if [ "$REMOTE_MODE" = "1" ] && [ -z "$AGY_ROTATE_BYPASS" ]; then
+{{- if .HakimiMode }}
+  # 哈基米远程模式要求常驻本地 agent（避免 agy 1.6.4 共享 cli-server 继承临时随机端口死链，且通过 remote_agent 标识避免误连普通本机代理）。
+  if ! curl -fsS -m 1 --noproxy '*' "http://$PROXY/healthz" 2>/dev/null | grep -q '"remote_agent"'; then
+    echo "agy-rotate: 哈基米远程模式需要常驻本地 agent 在 http://${PROXY} 运行（先执行：agy-rotate agent --listen ${PROXY}），或设置 AGY_ROTATE_BYPASS=1 绕过" >&2
+    exit 1
+  fi
+  if [ "$1" = "acp" ]; then
+    shift
+    case " $* " in
+      *" --cloud_code_endpoint"*) exec "$REAL_AGY" acp "$@" ;;
+    esac
+    exec "$REAL_AGY" acp --cloud_code_endpoint "http://$PROXY" "$@"
+  fi
+  {{- if .AICodeAddr }}
+  CLOUD_CODE_URL="http://$PROXY" AICODE_ENDPOINT_URL="http://$AICODE_PROXY" exec "$REAL_AGY" "$@"
+  {{- else }}
+  CLOUD_CODE_URL="http://$PROXY" exec "$REAL_AGY" "$@"
+  {{- end }}
+{{- else }}
 {{- if not $endpoint }}
   if [ -f "$CLIENT_CA_BUNDLE" ]; then
     SSL_CERT_FILE="$CLIENT_CA_BUNDLE"
@@ -71,6 +96,7 @@ done
   HTTPS_PROXY="http://$AGENT_ADDR" https_proxy="http://$AGENT_ADDR" "$REAL_AGY" "$@"
 {{- end }}
   exit $?
+{{- end }}
 fi
 
 if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 --noproxy '*' -o /dev/null "http://$PROXY/healthz" 2>/dev/null; then
@@ -82,7 +108,11 @@ if [ -z "$AGY_ROTATE_BYPASS" ] && curl -fsS -m 1 --noproxy '*' -o /dev/null "htt
     exec "$REAL_AGY" acp --cloud_code_endpoint "http://$PROXY" "$@"
   fi
 {{- if $endpoint }}
+  {{- if .AICodeAddr }}
+  CLOUD_CODE_URL="http://$PROXY" AICODE_ENDPOINT_URL="http://$AICODE_PROXY" exec "$REAL_AGY" "$@"
+  {{- else }}
   CLOUD_CODE_URL="http://$PROXY" exec "$REAL_AGY" "$@"
+  {{- end }}
 {{- else }}
   if [ "$TERMINAL_MODE" = "proxy" ]; then
     HTTPS_PROXY="http://$PROXY" https_proxy="http://$PROXY" exec "$REAL_AGY" "$@"

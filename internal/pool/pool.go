@@ -19,6 +19,7 @@ type Config struct {
 	QuotaInterval   time.Duration    // 后台额度刷新间隔，默认 30m
 	AfterUseRefresh time.Duration    // 推理成功后同一账号最短刷新间隔，默认 60s
 	RecheckInterval time.Duration    // validation_required/error 账号的自动复查间隔，默认 6h
+	AllowFree       bool             // 允许已确认的免费档账号（非试用、非未知）加入账号池并作为 Gemini 后备
 	Now             func() time.Time // 测试注入，默认 time.Now
 }
 
@@ -40,6 +41,9 @@ const (
 // currentKey 是分组当前账号在设置表里的 key，例如 current.gemini。
 func currentKey(g model.Group) string { return "current." + string(g) }
 
+// pinKey 是混池模式下手动固定账号在设置表里的 key，例如 pin.gemini（不引入数据库 Schema 变更）。
+func pinKey(g model.Group) string { return "pin." + string(g) }
+
 type cdKey struct {
 	email string
 	group model.Group
@@ -57,6 +61,7 @@ type Pool struct {
 	accounts  map[string]*model.Account
 	cooldowns map[cdKey]model.Cooldown
 	current   map[model.Group]string
+	manualPin map[model.Group]string // 用户通过 SetCurrent 手动固定的分组账号（区分自动 Free 兜底）
 	threshold float64
 	failures  map[string]int       // 连续临时检查失败次数
 	statusVer map[string]int64     // 状态版本，状态真正变化时递增；检查结束时据此判断状态是否被别处改过
@@ -101,6 +106,7 @@ func New(st model.Store, api model.GoogleAPI, cfg Config, log *slog.Logger) (*Po
 		accounts:  map[string]*model.Account{},
 		cooldowns: map[cdKey]model.Cooldown{},
 		current:   map[model.Group]string{},
+		manualPin: map[model.Group]string{},
 		threshold: cfg.Threshold,
 		failures:  map[string]int{},
 		statusVer: map[string]int64{},
@@ -142,6 +148,15 @@ func New(st model.Store, api model.GoogleAPI, cfg Config, log *slog.Logger) (*Po
 		}
 		if v != "" {
 			p.current[g] = v
+		}
+		if p.cfg.AllowFree {
+			pv, err := st.GetSetting(ctx, pinKey(g))
+			if err != nil {
+				return nil, fmt.Errorf("读取设置：%w", err)
+			}
+			if pv != "" {
+				p.manualPin[g] = pv
+			}
 		}
 	}
 	return p, nil
@@ -271,6 +286,13 @@ func (p *Pool) saveSetting(key string, read func() string) error {
 
 func (p *Pool) saveCurrent(g model.Group) error {
 	return p.saveSetting(currentKey(g), func() string { return p.current[g] })
+}
+
+func (p *Pool) savePin(g model.Group) error {
+	if !p.cfg.AllowFree {
+		return nil
+	}
+	return p.saveSetting(pinKey(g), func() string { return p.manualPin[g] })
 }
 
 // addEvent 写一条看板事件，同时记日志。

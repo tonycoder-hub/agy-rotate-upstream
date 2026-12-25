@@ -45,12 +45,22 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	stdin := fs.Bool("token-stdin", false, "从标准输入读取一次性注册 token")
 	name := fs.String("name", "", "机器名称")
 	real := fs.String("real", "", "原版 agy 路径")
-	dir := fs.String("dir", shimDir(), "shim 安装目录")
+	dir := fs.String("dir", "", "shim 安装目录（默认 ~/.local/bin，--hakimi 默认 ~/.local/share/agy-rotate/bin）")
 	endpoint := fs.Bool("endpoint", false, "终端通过 CLOUD_CODE_URL 接入本地 agent，跳过 CA 安装")
+	hakimi := fs.Bool("hakimi", false, "哈基米兼容模式：独立目录、零 MITM、保护 logout、连接常驻本地 agent")
+	agentAddr := fs.String("agent-addr", proxyAddr(), "哈基米远程模式下常驻本地 agent 地址")
 	upstreamProxy := fs.String("upstream-proxy", "", "连接中心网关的上游代理地址（写入客户端配置，支持 http/https/socks5/socks5h，direct 表示直连）")
 	fallbackProxy := fs.String("fallback-proxy", "", "连接中心网关的备用上游代理地址（写入客户端配置，direct 清除）")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	targetDir := *dir
+	if targetDir == "" {
+		if *hakimi {
+			targetDir = hakimiShimDir()
+		} else {
+			targetDir = shimDir()
+		}
 	}
 	upstreamCfg := resolveUpstreamConfig(upstream.Config{}, fs, *upstreamProxy, *fallbackProxy)
 	primaryUpstream, fallbackUpstream, err := upstream.ParseConfig(upstreamCfg)
@@ -80,7 +90,7 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	if *name == "" {
 		*name, _ = os.Hostname()
 	}
-	path := filepath.Join(*dir, "agy")
+	path := filepath.Join(targetDir, "agy")
 	realAgy, err := shimRealAgy(path, *real)
 	if err != nil {
 		return err
@@ -106,7 +116,8 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 		return err
 	}
 	mode := "direct"
-	if *endpoint {
+	noCA := *endpoint || *hakimi
+	if noCA {
 		mode = deploy.TerminalModeEndpoint
 	} else {
 		if _, err := certs.LoadOrCreate(client.Dir()); err != nil {
@@ -123,7 +134,14 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	script, err := deploy.Shim(deploy.ShimParams{RealAgy: realAgy, ProxyAddr: proxyAddr(), TerminalMode: mode, RemoteMode: true, ClientConfigDir: client.Dir(), AgentBinary: binary})
+	pAddr := proxyAddr()
+	if *hakimi {
+		pAddr = *agentAddr
+	}
+	script, err := deploy.Shim(deploy.ShimParams{
+		RealAgy: realAgy, ProxyAddr: pAddr, TerminalMode: mode,
+		RemoteMode: true, ClientConfigDir: client.Dir(), AgentBinary: binary, HakimiMode: *hakimi,
+	})
 	if err != nil {
 		return err
 	}
@@ -132,13 +150,16 @@ func cmdClientInstall(ctx context.Context, args []string) error {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(*dir, 0o755); err != nil {
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return err
 	}
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		return err
 	}
 	fmt.Printf("已注册机器 %s，配置保存在 %s\n已安装远程 agy shim %s\n", out.MachineID, client.Dir(), path)
+	if *hakimi {
+		fmt.Printf("请先启动常驻本地 agent：agy-rotate agent --listen %s\n", pAddr)
+	}
 	return nil
 }
 
@@ -200,12 +221,14 @@ func remoteRegister(ctx context.Context, hc *http.Client, server, token, name st
 }
 
 func cmdClientUninstall(_ context.Context) error {
-	path := filepath.Join(shimDir(), "agy")
-	if isOurShim(path) {
-		if err := os.Remove(path); err != nil {
-			return err
+	for _, dir := range []string{shimDir(), hakimiShimDir()} {
+		path := filepath.Join(dir, "agy")
+		if isOurShim(path) {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			fmt.Println("已删除", path)
 		}
-		fmt.Println("已删除", path)
 	}
 	if err := client.Clear(); err != nil {
 		return err

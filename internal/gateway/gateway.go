@@ -53,18 +53,20 @@ type bootstrapRegistrar interface {
 
 // Config 是远程网关配置。
 type Config struct {
-	Rotator        model.Rotator
-	Sessions       *lease.Scheduler
-	Machines       MachineRegistry
-	Settings       SettingsStore
-	BootstrapToken string
-	AllowedHosts   []string
-	MaxBody        int64
-	SessionIdle    time.Duration
-	PublicEnabled  bool
-	Transport      http.RoundTripper                                                 // 转发上游用；为 nil 时沿用 proxy 默认直连配置
-	Dial           func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道上游用；为 nil 时默认直连
-	Log            *slog.Logger
+	Rotator             model.Rotator
+	Sessions            *lease.Scheduler
+	Machines            MachineRegistry
+	Settings            SettingsStore
+	BootstrapToken      string
+	AllowedHosts        []string
+	MaxBody             int64
+	SessionIdle         time.Duration
+	PublicEnabled       bool
+	Transport           http.RoundTripper                                                 // 转发上游用；为 nil 时沿用 proxy 默认直连配置
+	Dial                func(ctx context.Context, network, addr string) (net.Conn, error) // 隧道上游用；为 nil 时默认直连
+	StrictNonIdempotent bool
+	CompatRouting       bool
+	Log                 *slog.Logger
 }
 
 type Gateway struct {
@@ -134,7 +136,15 @@ func New(cfg Config) (*Gateway, error) {
 		log:       cfg.Log,
 		dial:      dial,
 		registrar: registrar,
-		proxy:     proxy.New(proxy.Config{Rotator: sessions, MaxTries: 12, Transport: cfg.Transport, Dial: dial, Log: cfg.Log}),
+		proxy: proxy.New(proxy.Config{
+			Rotator:             sessions,
+			MaxTries:            12,
+			Transport:           cfg.Transport,
+			Dial:                dial,
+			StrictNonIdempotent: cfg.StrictNonIdempotent,
+			CompatRouting:       cfg.CompatRouting,
+			Log:                 cfg.Log,
+		}),
 	}, nil
 }
 
@@ -293,6 +303,11 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
+	targetMethod, ok := parseTargetMethod(r.Header, r.Method)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid target method")
+		return
+	}
 	if err := g.cfg.Machines.TouchMachine(r.Context(), m.ID, remoteIP(r), r.Header.Get("X-Agy-Client-Version"), time.Now().UTC()); err != nil {
 		writeError(w, http.StatusUnauthorized, "machine is unavailable")
 		return
@@ -309,6 +324,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 	ctx := lease.WithIdentity(r.Context(), lease.Identity{MachineID: m.ID, SessionID: session})
 	ctx = proxy.WithTargetHost(ctx, host)
 	rr := r.Clone(ctx)
+	rr.Method = targetMethod
 	rr.URL = &url.URL{
 		Path:       targetURL.Path,
 		RawPath:    targetURL.RawPath,
@@ -577,6 +593,23 @@ func hasDotSegment(p string) bool {
 		}
 	}
 	return false
+}
+
+func parseTargetMethod(h http.Header, fallback string) (string, bool) {
+	vals := h.Values("X-Agy-Target-Method")
+	if len(vals) == 0 {
+		return fallback, true
+	}
+	if len(vals) > 1 {
+		return "", false
+	}
+	m := strings.ToUpper(strings.TrimSpace(vals[0]))
+	switch m {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return m, true
+	default:
+		return "", false
+	}
 }
 
 var dropForwardHeaders = map[string]bool{

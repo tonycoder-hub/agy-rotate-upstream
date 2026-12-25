@@ -25,13 +25,16 @@ import (
 
 // Config 是代理配置，零值字段取注释里的默认值。
 type Config struct {
-	Rotator     model.Rotator
-	CA          *certs.CA                                                         // 为 nil 时不做 MITM，CONNECT 一律走隧道
-	Log         *slog.Logger                                                      // 默认 slog.Default()
-	MaxTries    int                                                               // 默认 12
-	UpstreamURL func(host string) string                                          // 默认 "https://"+host；测试指向 httptest
-	Transport   http.RoundTripper                                                 // 默认：不走环境代理、HTTP/2、ResponseHeaderTimeout 10m
-	Dial        func(ctx context.Context, network, addr string) (net.Conn, error) // CONNECT 隧道用，默认 net.Dialer
+	Rotator             model.Rotator
+	CA                  *certs.CA                                                         // 为 nil 时不做 MITM，CONNECT 一律走隧道
+	Log                 *slog.Logger                                                      // 默认 slog.Default()
+	MaxTries            int                                                               // 默认 12
+	UpstreamURL         func(host string) string                                          // 默认 "https://"+host；测试指向 httptest
+	Transport           http.RoundTripper                                                 // 默认：不走环境代理、HTTP/2、ResponseHeaderTimeout 10m
+	Dial                func(ctx context.Context, network, addr string) (net.Conn, error) // CONNECT 隧道用，默认 net.Dialer
+	StrictNonIdempotent bool                                                              // 为 true 时网络错误仅对只读白名单接口自动重试，禁止重放非幂等写/生成请求
+	CompatRouting       bool                                                              // 为 true 时开启哈基米兼容路由（嵌套 request.model、桌面端生成方法与 3P 别名）
+	CompositeQuota      func(ctx context.Context) (model.QuotaSummaryWireResponse, bool)  // 非 nil 时仅对本机非租约请求合成 retrieveUserQuotaSummary
 }
 
 type proxy struct {

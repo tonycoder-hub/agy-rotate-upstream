@@ -36,7 +36,15 @@ func cmdSetup(ctx context.Context, args []string) error {
 	proxyBind := fs.String("proxy-bind", envOr("AGY_ROTATE_PROXY_BIND", "127.0.0.1"), "代理宿主机绑定地址")
 	upstreamProxy := fs.String("upstream-proxy", "", "上游出网代理地址（写入 .env，支持 http/https/socks5/socks5h，direct 清除）")
 	fallbackProxy := fs.String("fallback-proxy", "", "备用上游出网代理地址（写入 .env，主代理预写建连失败时回退，direct 清除）")
+	hakimi := fs.Bool("hakimi", envBool("AGY_ROTATE_HAKIMI", false), "启用哈基米兼容模式")
+	allowFree := fs.Bool("allow-free", false, "允许已确认的免费档账号入池（Paid 优先，Free 兜底 Gemini）")
+	quotaMode := fs.String("quota-mode", envOr("AGY_ROTATE_QUOTA_MODE", ""), "retrieveUserQuotaSummary 响应模式：default 或 composite")
 	_ = fs.Parse(args)
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if qm := strings.ToLower(strings.TrimSpace(*quotaMode)); qm != "" && qm != "default" && qm != "composite" {
+		return fmt.Errorf("无效的 --quota-mode %q（仅支持 default 或 composite）", *quotaMode)
+	}
 
 	if err := os.MkdirAll(filepath.Join(*dir, "data"), 0o700); err != nil {
 		return err
@@ -87,6 +95,9 @@ func cmdSetup(ctx context.Context, args []string) error {
 		// 也不再改动进程级 PATH。
 		bin, err := googleapi.FindAgyBinary()
 		if err != nil {
+			bin, err = oauthprofile.FindOAuthBinary()
+		}
+		if err != nil {
 			return fmt.Errorf("找不到 agy，无法探测 client secret（也可以设置环境变量 AGY_ROTATE_CLIENT_SECRET）：%w", err)
 		}
 		fmt.Println("从 agy 二进制探测 OAuth client profile：", bin)
@@ -111,7 +122,11 @@ func cmdSetup(ctx context.Context, args []string) error {
 	// 在 access token 过期后统一返回 unauthorized_client。只有缺少一半
 	// profile 时才从当前 agy 补齐。
 	if secret == "" || clientID == "" {
-		if bin, findErr := googleapi.FindAgyBinary(); findErr == nil {
+		bin, findErr := googleapi.FindAgyBinary()
+		if findErr != nil {
+			bin, findErr = oauthprofile.FindOAuthBinary()
+		}
+		if findErr == nil {
 			c, err := newSetupGoogleClient()
 			if err != nil {
 				return err
@@ -173,10 +188,19 @@ func cmdSetup(ctx context.Context, args []string) error {
 		return err
 	}
 
+	var composeAllowFree *bool
+	if visited["allow-free"] {
+		v := *allowFree
+		composeAllowFree = &v
+	} else if _, hasEnv := os.LookupEnv("AGY_ROTATE_ALLOW_FREE"); hasEnv {
+		v := envBool("AGY_ROTATE_ALLOW_FREE", false)
+		composeAllowFree = &v
+	}
 	compose, err := deploy.Compose(deploy.ComposeParams{
 		Image: *image, WebPort: *webPort, ProxyPort: *proxyPort, WebBind: *webBind, ProxyBind: *proxyBind, TZ: *tz,
 		PublicURL: env["AGY_ROTATE_PUBLIC_URL"], RemoteEnabled: *remote,
 		SessionIdle: envOr("AGY_ROTATE_SESSION_IDLE", "30m"), AllowedTargets: envOr("AGY_ROTATE_ALLOWED_TARGETS", certs.DailyHost),
+		HakimiMode: *hakimi, AllowFree: composeAllowFree, QuotaMode: strings.TrimSpace(*quotaMode),
 	})
 	if err != nil {
 		return err

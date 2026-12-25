@@ -109,6 +109,11 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAgentError(w, http.StatusBadRequest, "absolute proxy requests are not supported")
 		return
 	}
+	if r.URL.Path == "/healthz" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"mode":"remote_agent"}`)
+		return
+	}
 	a.forward(w, r, certs.DailyHost)
 }
 
@@ -286,7 +291,11 @@ func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {
 		return
 	}
 	target := a.server.ResolveReference(&url.URL{Path: forwardPath})
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
+	reqMethod := r.Method
+	if reqMethod != http.MethodPost {
+		reqMethod = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(r.Context(), reqMethod, target.String(), bytes.NewReader(body))
 	if err != nil {
 		writeAgentError(w, http.StatusBadGateway, "build gateway request failed")
 		return
@@ -298,6 +307,9 @@ func (a *Agent) forward(w http.ResponseWriter, r *http.Request, host string) {
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
 	req.Header.Set("X-Agy-Session", a.cfg.Session)
 	req.Header.Set("X-Agy-Target-Host", host)
+	if r.Method != http.MethodPost {
+		req.Header.Set("X-Agy-Target-Method", r.Method)
+	}
 	path := r.URL.RequestURI()
 	if path == "" {
 		path = "/"

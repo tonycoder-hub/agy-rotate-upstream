@@ -152,7 +152,11 @@ func (p *Pool) Import(ctx context.Context, items []model.ImportItem) (model.Impo
 	}
 	detail := fmt.Sprintf("导入账号：新增 %d 个，更新 %d 个", res.Added, res.Updated)
 	if len(skipped) > 0 {
-		detail += fmt.Sprintf("，跳过 %d 个（非付费 Pro 或订阅检查失败）", len(skipped))
+		if p.cfg.AllowFree {
+			detail += fmt.Sprintf("，跳过 %d 个（订阅档位不符合要求或订阅检查失败）", len(skipped))
+		} else {
+			detail += fmt.Sprintf("，跳过 %d 个（非付费 Pro 或订阅检查失败）", len(skipped))
+		}
 	}
 	p.addEvent(model.EventAccount, "", "", detail)
 	jobs := make([]job, len(emails))
@@ -250,8 +254,19 @@ func (p *Pool) checkPaid(ctx context.Context, it *model.ImportItem) error {
 		return fmt.Errorf("查询订阅失败：%w", err)
 	}
 	if !ca.IsPaid() {
+		if p.cfg.AllowFree && ca.IsFree() {
+			it.TierID, it.TierName, it.PaidTier = ca.TierID, ca.TierName, ""
+			return nil
+		}
+		if p.cfg.AllowFree {
+			if ca.IsTrial() {
+				return fmt.Errorf("%w，试用版账号「%s」不可入池", model.ErrNotPaid, cmp.Or(ca.PaidTier, ca.TierName, ca.TierID))
+			}
+			return fmt.Errorf("%w，无法确认账号订阅档位（tier 信息缺失）", model.ErrNotPaid)
+		}
 		return fmt.Errorf("%w，这个号的订阅是「%s」", model.ErrNotPaid, cmp.Or(ca.PaidTier, "免费"))
 	}
+	it.TierID, it.TierName, it.PaidTier = ca.TierID, ca.TierName, cmp.Or(ca.PaidTier, ca.PaidTierID)
 	return nil
 }
 
@@ -299,6 +314,15 @@ func (p *Pool) upsert(items []model.ImportItem) ([]string, model.ImportResult, e
 		if it.Note != "" {
 			a.Note = it.Note
 		}
+		if it.TierID != "" {
+			a.TierID = it.TierID
+		}
+		if it.TierName != "" {
+			a.TierName = it.TierName
+		}
+		if it.PaidTier != "" {
+			a.PaidTier = it.PaidTier
+		}
 		a.UpdatedAt = now
 	}
 	p.mu.Unlock()
@@ -320,9 +344,29 @@ func (p *Pool) SetCurrent(ctx context.Context, email string) error {
 		p.mu.Unlock()
 		return notFound(email)
 	}
+	var pinChanged []model.Group
 	for _, g := range model.Groups {
+		if p.cfg.AllowFree {
+			if g == model.Group3P && !a.IsPaid() {
+				continue
+			}
+			if g != model.Group3P && !a.IsPaid() && !a.IsFree() {
+				continue
+			}
+		} else if a.IsFree() {
+			continue
+		}
+		if a.Quota != nil && a.Quota.Find(g) == nil {
+			continue
+		}
 		old := p.current[g]
-		if old == email || a.Quota != nil && a.Quota.Find(g) == nil {
+		if p.cfg.AllowFree {
+			p.manualPin[g] = email
+			pinChanged = append(pinChanged, g)
+		} else if p.manualPin[g] != email {
+			p.manualPin[g] = email
+		}
+		if old == email {
 			continue
 		}
 		p.current[g] = email
@@ -333,6 +377,11 @@ func (p *Pool) SetCurrent(ctx context.Context, email string) error {
 		groups, details = append(groups, g), append(details, d)
 	}
 	p.mu.Unlock()
+	for _, g := range pinChanged {
+		if err := p.savePin(g); err != nil {
+			return err
+		}
+	}
 	for i, g := range groups {
 		if err := p.saveCurrent(g); err != nil {
 			return err
@@ -363,7 +412,7 @@ func (p *Pool) SetEnabled(ctx context.Context, email string, enabled bool) error
 
 // RemoveAccount 删除账号及其冷却；它是某分组的当前账号时清掉该分组的 current。
 func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
-	var cleared []model.Group
+	var cleared, clearedPins []model.Group
 	// 持有 persistMu 删除，避免并发的 saveAccount 把账号写回去
 	p.persistMu.Lock()
 	p.mu.Lock()
@@ -383,6 +432,10 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 				delete(p.current, g)
 				cleared = append(cleared, g)
 			}
+			if p.manualPin[g] == email {
+				delete(p.manualPin, g)
+				clearedPins = append(clearedPins, g)
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -398,6 +451,9 @@ func (p *Pool) RemoveAccount(ctx context.Context, email string) error {
 		return err
 	}
 	detail := "删除账号 " + email
+	for _, g := range clearedPins {
+		p.savePin(g)
+	}
 	for _, g := range cleared {
 		p.saveCurrent(g)
 		detail += "，" + g.Label() + "暂无当前账号"
