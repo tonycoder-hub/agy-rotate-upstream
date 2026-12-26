@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -281,5 +282,68 @@ func TestFirstCertPEMDropsTrailingCerts(t *testing.T) {
 	}
 	if _, err := firstCertPEM([]byte("-----BEGIN EC PRIVATE KEY-----\nAA==\n-----END EC PRIVATE KEY-----\n")); err == nil {
 		t.Fatal("非证书 PEM 应报错")
+	}
+}
+
+func TestCmdShimProtectsThirdPartyWrapperMentioningMarker(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	shimTargetDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shimTargetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realAgy := filepath.Join(realDir, "agy")
+	if err := os.WriteFile(realAgy, []byte("\x7fELF binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 与 internal/googleapi/agy_test.go 同结构的第三方包装脚本，注释里提及 # agy-rotate shim
+	foreign := "#!/bin/sh\n# third-party wrapper\n# mentions # agy-rotate shim\nexec '" + realAgy + "' \"$@\"\n"
+	shimPath := filepath.Join(shimTargetDir, "agy")
+	if err := os.WriteFile(shimPath, []byte(foreign), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// shim uninstall 必须拒绝并保留原文件内容
+	if err := cmdShim(context.Background(), []string{"uninstall", "--dir", shimTargetDir}); err == nil {
+		t.Fatal("shim uninstall 误将第三方包装脚本识别为自有 shim")
+	}
+	got, err := os.ReadFile(shimPath)
+	if err != nil || string(got) != foreign {
+		t.Fatalf("uninstall 后第三方脚本受损: err=%v got=%q", err, got)
+	}
+
+	// shim install（不带 --force）必须拒绝覆盖并保留原文件内容
+	if err := cmdShim(context.Background(), []string{"install", "--endpoint", "--dir", shimTargetDir, "--real", realAgy}); err == nil {
+		t.Fatal("shim install 无 --force 时不应覆盖第三方包装脚本")
+	}
+	got, err = os.ReadFile(shimPath)
+	if err != nil || string(got) != foreign {
+		t.Fatalf("install 失败后第三方脚本受损: err=%v got=%q", err, got)
+	}
+
+	// findRealAgy 不应误跳过注释里提及标记的第三方包装脚本
+	t.Setenv("PATH", shimTargetDir+string(os.PathListSeparator)+realDir)
+	if found, err := findRealAgy(filepath.Join(dir, "other")); err != nil || found != shimPath {
+		t.Fatalf("findRealAgy 不应误跳过第三方包装脚本: got=%q err=%v want=%q", found, err, shimPath)
+	}
+
+	// 正常生成的自有 shim 应被 findRealAgy 跳过且可被 uninstall 正常删除
+	ownDir := filepath.Join(dir, "own")
+	if err := cmdShim(context.Background(), []string{"install", "--endpoint", "--dir", ownDir, "--real", realAgy}); err != nil {
+		t.Fatalf("安装自有 shim 失败: %v", err)
+	}
+	t.Setenv("PATH", ownDir+string(os.PathListSeparator)+realDir)
+	if found, err := findRealAgy(filepath.Join(dir, "other")); err != nil || found != realAgy {
+		t.Fatalf("findRealAgy 应跳过自有 shim 并找到原版 agy: got=%q err=%v want=%q", found, err, realAgy)
+	}
+	if err := cmdShim(context.Background(), []string{"uninstall", "--dir", ownDir}); err != nil {
+		t.Fatalf("卸载自有 shim 失败: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ownDir, "agy")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("自有 shim 卸载后仍存在: err=%v", err)
 	}
 }

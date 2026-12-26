@@ -400,3 +400,38 @@ func TestFindAgyBinary(t *testing.T) {
 		}
 	})
 }
+
+func TestIsOwnShim(t *testing.T) {
+	accepts := []struct {
+		name string
+		head []byte
+	}{
+		{"标准 LF 两行头部", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/x'\n")},
+		{"CRLF 两行头部", []byte("#!/bin/sh\r\n# agy-rotate shim\r\nREAL_AGY='/x'\r\n")},
+	}
+	for _, tc := range accepts {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if !isOwnShim(tc.head) {
+				t.Fatalf("%s 应识别为自有 shim", tc.name)
+			}
+		})
+	}
+	rejects := []struct {
+		name string
+		head []byte
+	}{
+		{"非 #!/bin/sh 解释器", []byte("#!/bin/bash\n# agy-rotate shim\n")},
+		{"第三行才提及标记", []byte("#!/bin/sh\n# third-party wrapper\n# mentions # agy-rotate shim\n")},
+		{"第三行整行完全等于标记", []byte("#!/bin/sh\n# third-party wrapper\n# agy-rotate shim\n")},
+		{"首行包含多余回车 \\r\\r\\n", []byte("#!/bin/sh\r\r\n# agy-rotate shim\n")},
+		{"标记行包含多余回车 \\r\\r\\n", []byte("#!/bin/sh\n# agy-rotate shim\r\r\n")},
+		{"标记行带额外后缀", []byte("#!/bin/sh\n# agy-rotate shim (custom)\n")},
+	}
+	for _, tc := range rejects {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if isOwnShim(tc.head) {
+				t.Fatalf("%s 不应识别为自有 shim", tc.name)
+			}
+		})
+	}
+}

@@ -134,15 +134,15 @@ func findExecTarget(head []byte) (target string, doubleQuoted bool, ok bool) {
 	return "", false, false
 }
 
-// isOwnShim 按 deploy/agy-shim.sh.tmpl 固定格式检查脚本第二行是否为 shimMarker，
-// 避免误跳过仅在注释中提及该字样的一般第三方脚本。
+// isOwnShim 按 deploy/agy-shim.sh.tmpl 固定两行头部识别本工具生成的包装脚本，
+// 与 deploy.ParseShim 保持一致，避免误跳过仅在注释中提及该字样或使用其他解释器的第三方脚本。
 func isOwnShim(head []byte) bool {
-	_, rest, ok := bytes.Cut(head, []byte("\n"))
-	if !ok {
+	first, rest, ok := bytes.Cut(head, []byte("\n"))
+	if !ok || string(bytes.TrimSuffix(first, []byte("\r"))) != "#!/bin/sh" {
 		return false
 	}
-	secondLine, _, _ := bytes.Cut(rest, []byte("\n"))
-	return string(bytes.TrimRight(secondLine, "\r")) == shimMarker
+	second, _, _ := bytes.Cut(rest, []byte("\n"))
+	return string(bytes.TrimSuffix(second, []byte("\r"))) == shimMarker
 }
 
 // DiscoverSecret 从 agy 二进制里找出 OAuth client secret：流式扫描出全部 GOCSPX- 候选，

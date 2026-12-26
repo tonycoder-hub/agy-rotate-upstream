@@ -47,8 +47,8 @@ func runShim(t *testing.T, proxyAddr, mode string, env []string, args ...string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(script, ShimMarker) {
-		t.Fatal("脚本缺少标记")
+	if _, ok := ParseShim([]byte(script)); !ok {
+		t.Fatal("生成的脚本无法通过 ParseShim 校验")
 	}
 	shim := filepath.Join(dir, "agy")
 	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
@@ -117,8 +117,69 @@ func TestShimQuotesPathsAndParsesBack(t *testing.T) {
 	if got, ok := ParseShim([]byte(out)); !ok || got != want {
 		t.Fatalf("ParseShim = %+v, %v; want %+v", got, ok, want)
 	}
-	if _, ok := ParseShim([]byte("#!/bin/sh\nREAL_AGY=/x\n")); ok {
-		t.Fatal("没有标记的脚本不应识别为本工具生成")
+	// CRLF 换行仍可正确识别并回读参数
+	crlf := strings.ReplaceAll(out, "\n", "\r\n")
+	if got, ok := ParseShim([]byte(crlf)); !ok || got != want {
+		t.Fatalf("ParseShim(CRLF) = %+v, %v; want %+v", got, ok, want)
+	}
+	// 远程与 endpoint 包装脚本均可回读
+	remoteWant := ShimParams{
+		RealAgy:         "/usr/local/bin/agy",
+		TerminalMode:    TerminalModeEndpoint,
+		RemoteMode:      true,
+		ClientConfigDir: "/tmp/client cfg",
+		AgentBinary:     "/usr/local/bin/agy-rotate",
+	}
+	remoteOut, err := Shim(remoteWant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ParseShim([]byte(remoteOut)); !ok || got != remoteWant {
+		t.Fatalf("ParseShim(remote) = %+v, %v; want %+v", got, ok, remoteWant)
+	}
+	// 合法 Unix 路径包含字面换行时，shq 保留换行，ParseShim 仍须正确识别并完整回读
+	nlWant := ShimParams{
+		RealAgy:      "/tmp/a\nb/agy",
+		ProxyAddr:    "127.0.0.1:18121",
+		TerminalMode: "direct",
+	}
+	nlOut, err := Shim(nlWant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ParseShim([]byte(nlOut)); !ok || got != nlWant {
+		t.Fatalf("ParseShim(newline path) = %+v, %v; want %+v", got, ok, nlWant)
+	}
+}
+
+func TestParseShimRejectsForeignAndMalformed(t *testing.T) {
+	rejects := []struct {
+		name string
+		data []byte
+	}{
+		{"缺少标记", []byte("#!/bin/sh\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"第三方包装脚本在后续注释提及标记", []byte("#!/bin/sh\n# third-party wrapper\n# mentions # agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\nexec /usr/local/bin/agy \"$@\"\n")},
+		{"echo 字符串里包含标记", []byte("#!/bin/sh\necho '# agy-rotate shim'\nexec /usr/local/bin/agy \"$@\"\n")},
+		{"第二行带多余后缀", []byte("#!/bin/sh\n# agy-rotate shim (custom)\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"非 #!/bin/sh 头部", []byte("#!/bin/bash\n# agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"仅有两行头部缺少核心赋值", []byte("#!/bin/sh\n# agy-rotate shim\n")},
+		{"缺少 PROXY 赋值", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/x'\nTERMINAL_MODE='direct'\n")},
+		{"缺少 TERMINAL_MODE 赋值", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\n")},
+		{"REAL_AGY 为空单引号", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY=''\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"REAL_AGY 使用非 shq 双引号空串", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY=\"\"\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"首行包含多余回车 \\r\\r\\n", []byte("#!/bin/sh\r\r\n# agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"标记行包含多余回车 \\r\\r\\n", []byte("#!/bin/sh\n# agy-rotate shim\r\r\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"赋值行包含多余回车 \\r\\r\\n", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/x'\r\r\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"包含 NUL 字节的伪造文件", []byte("#!/bin/sh\n# agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n\x00ELF")},
+		{"二进制文件内含标记字节", []byte("\x7fELF\x00# agy-rotate shim\nREAL_AGY='/x'\nPROXY='127.0.0.1:1'\nTERMINAL_MODE='direct'\n")},
+		{"缺少首行换行", []byte("#!/bin/sh # agy-rotate shim")},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := ParseShim(tc.data); ok {
+				t.Fatalf("%s 不应识别为本工具生成的包装脚本", tc.name)
+			}
+		})
 	}
 }
 
